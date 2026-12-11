@@ -22,6 +22,7 @@ export interface CsvRow {
   Link: string
   "Open date": string
   Eligibility: string
+  Description?: string
 }
 
 export interface EnrichedScholarship {
@@ -49,6 +50,12 @@ export interface LinkReport {
   statusCode: number | null
   redirectUrl: string | null
 }
+
+// Shared by the plain-fetch and Playwright strategies so every client presents
+// the same ordinary desktop Chrome identity. Playwright's default UA contains
+// "HeadlessChrome", which Cloudflare and CloudFront answer with a 403.
+export const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 // --- Month typo corrections ---
 
@@ -180,6 +187,14 @@ export type CsvIssueKind =
   | "missing-link"
   | "duplicate-slug"
 
+export const CSV_ISSUE_LABELS: Record<CsvIssueKind, string> = {
+  "missing-education-level": "Missing education level",
+  "malformed-deadline": "Malformed deadline",
+  "misspelled-month": "Misspelled or miscased month",
+  "missing-link": "Missing link",
+  "duplicate-slug": "Duplicate name + deadline",
+}
+
 export interface CsvIssue {
   kind: CsvIssueKind
   /** 1-based index among parsed data records — not a file line number, since
@@ -294,6 +309,13 @@ export function parseCsv(filePath: string): CsvRow[] {
   )
 }
 
+// A hand-written description in the CSV wins over anything scraped, and a
+// row that has one is never fetched. This is the escape hatch for sites that
+// block headless browsers.
+export function curatedDescription(row: Pick<CsvRow, "Description">): string {
+  return (row.Description ?? "").replace(/\s+/g, " ").trim()
+}
+
 export function cleanUrl(url: string): string {
   return url.trim().replace(/\s+/g, "")
 }
@@ -313,6 +335,27 @@ export function formatProviderFromDomain(domain: string): string {
     .slice(0, -1)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ")
+}
+
+/**
+ * A page Playwright loaded but that carries no usable text: a bot-challenge
+ * interstitial or an empty body. Caching these freezes a blank description.
+ */
+const INTERSTITIAL_TITLES = [
+  "just a moment",
+  "attention required",
+  "access denied",
+  "access to this page has been denied",
+  "verify you are human",
+  "security check",
+  "403 forbidden",
+  "forbidden",
+]
+
+export function isEmptyScrape(title: string | null, bodyText: string): boolean {
+  const normalized = (title ?? "").trim().toLowerCase()
+  if (INTERSTITIAL_TITLES.some((t) => normalized.startsWith(t))) return true
+  return bodyText.trim().length === 0
 }
 
 export function generateDescription(

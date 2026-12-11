@@ -18,6 +18,8 @@ npm run validate-csv      # Data pipeline step 0 — CSV pre-flight (fast, no ne
 npm run check-links       # Data pipeline step 1
 npm run scrape-scholarships  # Data pipeline step 2
 npm run tag-eligibilities    # Data pipeline step 3 (re-tag only)
+npm run pipeline-report      # Data pipeline step 4 — writes ScholarshipGenerationReport-YYYY-MM-DD.md (dead links, CSV issues, tag coverage)
+npm run pipeline             # Steps 1, 2, 4 in one go
 npm run convert:blogs     # Generate content/blog/*.mdx from ScholarshipBlogs.md
 ```
 

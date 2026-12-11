@@ -12,6 +12,8 @@ import {
   formatProviderFromDomain,
   cleanUrl,
   generateDescription,
+  isEmptyScrape,
+  curatedDescription,
 } from "./utils"
 
 describe("correctMonthTypo", () => {
@@ -279,6 +281,40 @@ describe("generateDescription", () => {
     const ogDesc = "A prestigious scholarship providing $25,000 to outstanding students in engineering fields."
     const result = generateDescription(text, "Engineering Award", ogDesc)
     expect(result.length).toBeGreaterThan(30)
+  })
+})
+
+describe("curatedDescription", () => {
+  it("returns an empty string when the column is absent or blank", () => {
+    expect(curatedDescription({})).toBe("")
+    expect(curatedDescription({ Description: "   " })).toBe("")
+  })
+
+  it("trims and collapses whitespace in a hand-written description", () => {
+    expect(curatedDescription({ Description: "  Awards $1,000\n  to nursing students.  " })).toBe(
+      "Awards $1,000 to nursing students."
+    )
+  })
+})
+
+describe("isEmptyScrape", () => {
+  it("flags bot-wall interstitials by title, case-insensitively", () => {
+    expect(isEmptyScrape("Just a moment...", "Enable JavaScript and cookies to continue")).toBe(true)
+    expect(isEmptyScrape("just a moment", "x")).toBe(true)
+    expect(isEmptyScrape("Attention Required! | Cloudflare", "Why have I been blocked?")).toBe(true)
+    expect(isEmptyScrape("Access Denied", "You don't have permission to access this resource.")).toBe(true)
+    expect(isEmptyScrape("Access to this page has been denied", "Please verify you are a human")).toBe(true)
+    expect(isEmptyScrape("403 Forbidden", "You don't have permission to access this resource.")).toBe(true)
+  })
+
+  it("flags a page with no body text", () => {
+    expect(isEmptyScrape("Scholarship | Foundation", "   \n  ")).toBe(true)
+    expect(isEmptyScrape(null, "")).toBe(true)
+  })
+
+  it("accepts a normal page", () => {
+    expect(isEmptyScrape("Annual Scholarship", "Apply by May 1 for a $1,000 award.")).toBe(false)
+    expect(isEmptyScrape(null, "Apply by May 1.")).toBe(false)
   })
 })
 

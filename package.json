@@ -21,6 +21,8 @@
 		"validate-csv": "npx tsx scripts/check-links.ts --validate-only",
 		"scrape-scholarships": "npx tsx scripts/scrape-scholarships.ts",
 		"tag-eligibilities": "npx tsx scripts/tag-eligibilities.ts",
+		"pipeline-report": "npx tsx scripts/pipeline-report.ts",
+		"pipeline": "npm run check-links && npm run scrape-scholarships && npm run pipeline-report",
 		"convert:blogs": "npx tsx scripts/convert-blogs.ts"
 	},
 	"dependencies": {
