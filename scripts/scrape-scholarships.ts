@@ -13,6 +13,9 @@ import {
   parseCsv,
   cleanUrl,
   generateDescription,
+  curatedDescription,
+  isEmptyScrape,
+  BROWSER_UA,
   type LinkReport,
   type EnrichedScholarship,
   type CsvRow,
@@ -43,19 +46,20 @@ interface ScrapeResult {
 
 // --- Browser management (lazy launch, same pattern as check-links.ts) ---
 
-let browser: Browser | null = null
+// Cache the launch promise, not the browser: a batch of 5 cache misses would
+// otherwise launch 5 Chromiums and leak 4 of them.
+let browserLaunch: Promise<Browser> | null = null
 
-async function getBrowser(): Promise<Browser> {
-  if (!browser) {
-    browser = await chromium.launch({ headless: true })
-  }
-  return browser
+function getBrowser(): Promise<Browser> {
+  browserLaunch ??= chromium.launch({ headless: true })
+  return browserLaunch
 }
 
 async function closeBrowser(): Promise<void> {
-  if (browser) {
-    await browser.close()
-    browser = null
+  if (browserLaunch) {
+    const b = await browserLaunch
+    browserLaunch = null
+    await b.close()
   }
 }
 
@@ -95,9 +99,24 @@ function buildCsvLookup(rows: CsvRow[]): Map<string, CsvRow> {
   return map
 }
 
+// Same two identities as check-links.ts, in the order that unblocks the most
+// pages here. A challenge page or error from one is retried with the other.
+const SCRAPE_IDENTITIES: Array<string | undefined> = [BROWSER_UA, undefined]
+
 async function scrapeUrl(url: string): Promise<ScrapeResult | null> {
+  let last: ScrapeResult | null = null
+  for (const userAgent of SCRAPE_IDENTITIES) {
+    const result = await scrapeOnce(url, userAgent)
+    if (result && !isEmptyScrape(result.title, result.bodyText)) return result
+    last = result ?? last
+  }
+  return last
+}
+
+async function scrapeOnce(url: string, userAgent: string | undefined): Promise<ScrapeResult | null> {
   const b = await getBrowser()
-  const page = await b.newPage()
+  const context = await b.newContext({ userAgent })
+  const page = await context.newPage()
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: SCRAPE_TIMEOUT_MS })
 
@@ -119,7 +138,7 @@ async function scrapeUrl(url: string): Promise<ScrapeResult | null> {
     console.error(`  ERROR scraping ${url}: ${err instanceof Error ? err.message : String(err)}`)
     return null
   } finally {
-    await page.close()
+    await context.close()
   }
 }
 
@@ -129,7 +148,7 @@ async function processScholarship(
   force: boolean
 ): Promise<{
   scholarship: Partial<EnrichedScholarship>
-  scraped: boolean
+  outcome: "scraped" | "cached" | "curated" | "empty" | "error"
 }> {
   const slug = entry.slug
 
@@ -148,15 +167,21 @@ async function processScholarship(
     eligibilityTags: classify(eligibility),
     season: deriveSeason(csvRow.Deadline),
     image: "gradient",
-    description: "",
+    description: curatedDescription(csvRow),
     provider: "",
+  }
+
+  if (scholarship.description) {
+    scholarship.provider = formatProviderFromDomain(extractDomain(entry.url))
+    return { scholarship, outcome: "curated" }
   }
 
   // Cache holds scraped *web* content only. The CSV stays the source of truth
   // for curated fields, so rebuild them every run — otherwise a CSV edit never
   // reaches the enriched output for an already-cached slug.
   const scrapedPath = path.join(SCRAPED_DIR, `${slug}.json`)
-  if (!force && fs.existsSync(scrapedPath)) {
+  let cached: Partial<EnrichedScholarship> | null = null
+  if (fs.existsSync(scrapedPath)) {
     // `_scraped` is raw page capture kept for cache debugging only. Drop it here
     // so it never reaches the committed enriched JSON.
     const { _scraped, ...existing } = JSON.parse(
@@ -165,56 +190,65 @@ async function processScholarship(
     // The slug is name + deadline, so a URL swap alone keeps the same cache
     // entry. Re-scrape rather than pair a new link with the old site's copy.
     const urlUnchanged = !existing.link || existing.link === scholarship.link
-    if (urlUnchanged) {
-      return {
-        scholarship: {
-          ...existing,
-          ...scholarship,
-          provider: existing.provider ?? "",
-          description: existing.description ?? "",
-        },
-        scraped: false,
+    // Older runs cached challenge pages and failed fetches as successes.
+    const hasContent =
+      _scraped && !isEmptyScrape(_scraped.title ?? null, _scraped.bodyText ?? "")
+    if (urlUnchanged && hasContent) {
+      cached = {
+        ...existing,
+        ...scholarship,
+        provider: existing.provider ?? "",
+        description: existing.description ?? "",
       }
     }
   }
+  if (cached && !force) return { scholarship: cached, outcome: "cached" }
 
   const result = await scrapeUrl(entry.url)
 
-  if (result) {
-    scholarship.provider =
-      result.ogSiteName ?? formatProviderFromDomain(extractDomain(entry.url))
-
-    scholarship.description = generateDescription(
-      result.bodyText,
-      csvRow["Scholarship Name"],
-      result.ogDescription
-    )
-
-    // Cache scraped data
-    fs.writeFileSync(
-      scrapedPath,
-      JSON.stringify(
-        {
-          ...scholarship,
-          _scraped: {
-            title: result.title,
-            ogDescription: result.ogDescription,
-            ogSiteName: result.ogSiteName,
-            bodyText: result.bodyText.slice(0, 2000),
-          },
-        },
-        null,
-        2
-      )
-    )
-  } else {
-    scholarship.provider = formatProviderFromDomain(
-      extractDomain(entry.url)
-    )
-    fs.writeFileSync(scrapedPath, JSON.stringify(scholarship, null, 2))
+  if (!result) {
+    // A timeout or navigation error says nothing about the page, so a good
+    // capture from an earlier run (reachable under --force) must survive it.
+    if (cached) return { scholarship: cached, outcome: "cached" }
+    scholarship.provider = formatProviderFromDomain(extractDomain(entry.url))
+    return { scholarship, outcome: "error" }
   }
 
-  return { scholarship, scraped: true }
+  if (isEmptyScrape(result.title, result.bodyText)) {
+    console.warn(`  EMPTY: ${entry.url} loaded with no usable text (${result.title ?? "no title"})`)
+    // Not cached, so the next run retries instead of freezing a blank
+    // description. Also clear any entry an older run left behind for this slug.
+    fs.rmSync(scrapedPath, { force: true })
+    scholarship.provider = formatProviderFromDomain(extractDomain(entry.url))
+    return { scholarship, outcome: "empty" }
+  }
+
+  scholarship.provider =
+    result.ogSiteName ?? formatProviderFromDomain(extractDomain(entry.url))
+
+  scholarship.description = generateDescription(
+    result.bodyText,
+    csvRow["Scholarship Name"],
+    result.ogDescription
+  )
+
+  fs.writeFileSync(
+    scrapedPath,
+    JSON.stringify(
+      {
+        ...scholarship,
+        _scraped: {
+          title: result.title,
+          ogDescription: result.ogDescription,
+          ogSiteName: result.ogSiteName,
+          bodyText: result.bodyText.slice(0, 2000),
+        },
+      },
+      null,
+      2
+    )
+  )
+  return { scholarship, outcome: "scraped" }
 }
 
 // --- CLI flag parsers ---
@@ -315,6 +349,9 @@ async function main() {
 
   let scraped = 0
   let skipped = 0
+  let curated = 0
+  let empty = 0
+  let errored = 0
   let failed = 0
 
   const allScholarships: Partial<EnrichedScholarship>[] = []
@@ -339,8 +376,11 @@ async function main() {
         continue
       }
       allScholarships.push(result.scholarship)
-      if (result.scraped) scraped++
-      else skipped++
+      if (result.outcome === "scraped") scraped++
+      else if (result.outcome === "cached") skipped++
+      else if (result.outcome === "curated") curated++
+      else if (result.outcome === "empty") empty++
+      else errored++
     }
 
     const progress = Math.min(i + BATCH_SIZE, aliveEntries.length)
@@ -375,7 +415,7 @@ async function main() {
         eligibilityTags: classify(eligibility),
         season: deriveSeason(row.Deadline),
         image: "gradient",
-        description: "",
+        description: curatedDescription(row),
         provider: row.Link
           ? formatProviderFromDomain(extractDomain(cleanUrl(row.Link)))
           : "",
@@ -390,7 +430,10 @@ async function main() {
   if (season !== "all") console.log(`  Season:           ${season}`)
   console.log(`  Scraped:          ${scraped}`)
   console.log(`  Skipped (cached): ${skipped}`)
-  console.log(`  Failed:           ${failed}`)
+  console.log(`  Curated (CSV):    ${curated}`)
+  console.log(`  No content:       ${empty}`)
+  console.log(`  Fetch errors:     ${errored}`)
+  console.log(`  No CSV match:     ${failed}`)
   console.log(`  Total output:     ${allScholarships.length}`)
   if (!limit) {
     console.log(`\nEnriched data: ${ENRICHED_PATH}`)

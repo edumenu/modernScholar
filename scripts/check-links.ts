@@ -3,6 +3,8 @@ import {
   cleanUrl,
   generateSlug,
   validateCsvRows,
+  CSV_ISSUE_LABELS,
+  BROWSER_UA,
   type CsvIssue,
   type CsvIssueKind,
   type LinkReport,
@@ -21,9 +23,6 @@ const PLAYWRIGHT_TIMEOUT_MS = 30_000
 const BATCH_SIZE = 5
 const BATCH_DELAY_MS = 1_000
 
-const BROWSER_UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-
 type CheckResult = {
   status: "alive" | "redirect" | "dead" | "unknown"
   statusCode: number | null
@@ -33,20 +32,21 @@ type CheckResult = {
 // impit with Chrome TLS fingerprint impersonation
 const impit = new Impit({ browser: "chrome", timeout: TIMEOUT_MS })
 
-// Playwright browser (lazy-launched, for hard 403s)
-let browser: Browser | null = null
+// Playwright browser, lazy-launched as the final arbiter for failing URLs. The
+// promise is cached, not the browser: a batch of 5 can miss at once, and
+// caching the result would launch 5 Chromiums and leak 4 of them.
+let browserLaunch: Promise<Browser> | null = null
 
-async function getBrowser(): Promise<Browser> {
-  if (!browser) {
-    browser = await chromium.launch({ headless: true })
-  }
-  return browser
+function getBrowser(): Promise<Browser> {
+  browserLaunch ??= chromium.launch({ headless: true })
+  return browserLaunch
 }
 
 async function closeBrowser(): Promise<void> {
-  if (browser) {
-    await browser.close()
-    browser = null
+  if (browserLaunch) {
+    const b = await browserLaunch
+    browserLaunch = null
+    await b.close()
   }
 }
 
@@ -73,41 +73,51 @@ async function fetchWithTimeout(
   }
 }
 
+// Bot walls disagree: some reject the stock headless identity, others reset the
+// connection when the UA claims a Chrome version the browser's HTTP/2
+// fingerprint contradicts. Try both before calling the link dead.
+const PLAYWRIGHT_IDENTITIES: Array<string | undefined> = [undefined, BROWSER_UA]
+
 async function checkWithPlaywright(url: string): Promise<CheckResult | null> {
-  try {
-    const b = await getBrowser()
-    const page = await b.newPage()
+  for (const userAgent of PLAYWRIGHT_IDENTITIES) {
     try {
-      const response = await page.goto(url, {
-        waitUntil: "load",
-        timeout: PLAYWRIGHT_TIMEOUT_MS,
-      })
-      const status = response?.status() ?? 0
-      if (status >= 200 && status < 400) {
-        return { status: "alive", statusCode: status, redirectUrl: null }
+      const b = await getBrowser()
+      const context = await b.newContext({ userAgent })
+      try {
+        const page = await context.newPage()
+        const response = await page.goto(url, {
+          waitUntil: "load",
+          timeout: PLAYWRIGHT_TIMEOUT_MS,
+        })
+        const status = response?.status() ?? 0
+        if (status >= 200 && status < 400) {
+          return { status: "alive", statusCode: status, redirectUrl: null }
+        }
+      } finally {
+        await context.close()
       }
-      return null
-    } finally {
-      await page.close()
+    } catch {
+      // navigation error — try the next identity
     }
-  } catch {
-    return null
   }
+  return null
 }
 
 async function checkUrl(url: string): Promise<CheckResult> {
-  // Strategy 1: impit HEAD with Chrome TLS fingerprint (fast, low bandwidth)
+  // Strategy 1: impit HEAD with Chrome TLS fingerprint (fast, low bandwidth).
+  // Some servers answer HEAD with 404 for pages that exist, so any failure
+  // here falls through to GET rather than being trusted.
+  let lastStatusCode: number | null = null
   try {
     const response = await impit.fetch(url, { method: "HEAD", redirect: "manual" })
     const result = classifyResponse(response.status, response.headers)
     if (result.status !== "dead") return result
-    if (response.status !== 403 && response.status !== 405) return result
+    lastStatusCode = response.status
   } catch {
     // impit HEAD failed (connection error, TLS mismatch) — fall through
   }
 
   // Strategy 2: impit GET with Chrome TLS fingerprint
-  let lastStatusCode: number | null = null
   try {
     const response = await impit.fetch(url, { method: "GET", redirect: "manual" })
     const result = classifyResponse(response.status, response.headers)
@@ -151,11 +161,10 @@ async function checkUrl(url: string): Promise<CheckResult> {
     // Native fetch also failed — fall through to Playwright
   }
 
-  // Strategy 5: Playwright headless browser (last resort for hard 403s from nginx/WAFs)
-  if (lastStatusCode === 403 || lastStatusCode === null) {
-    const pwResult = await checkWithPlaywright(url)
-    if (pwResult) return pwResult
-  }
+  // Strategy 5: Playwright headless browser. Final arbiter for anything still
+  // failing — only truly dead links pay for this, so it stays cheap overall.
+  const pwResult = await checkWithPlaywright(url)
+  if (pwResult) return pwResult
 
   return { status: "dead", statusCode: lastStatusCode, redirectUrl: null }
 }
@@ -169,14 +178,6 @@ async function processBatch(entries: { url: string; slug: string; name: string }
   )
 }
 
-const ISSUE_LABELS: Record<CsvIssueKind, string> = {
-  "missing-education-level": "Missing education level",
-  "malformed-deadline": "Malformed deadline",
-  "misspelled-month": "Misspelled or miscased month",
-  "missing-link": "Missing link",
-  "duplicate-slug": "Duplicate name + deadline",
-}
-
 const MAX_LISTED_PER_KIND = 10
 
 function reportCsvIssues(issues: CsvIssue[], strict: boolean): void {
@@ -187,11 +188,11 @@ function reportCsvIssues(issues: CsvIssue[], strict: boolean): void {
 
   console.log(`CSV pre-flight: ${issues.length} issue(s)\n`)
 
-  for (const kind of Object.keys(ISSUE_LABELS) as CsvIssueKind[]) {
+  for (const kind of Object.keys(CSV_ISSUE_LABELS) as CsvIssueKind[]) {
     const matching = issues.filter((issue) => issue.kind === kind)
     if (matching.length === 0) continue
 
-    console.log(`  ${ISSUE_LABELS[kind]} — ${matching.length}`)
+    console.log(`  ${CSV_ISSUE_LABELS[kind]} — ${matching.length}`)
     for (const issue of matching.slice(0, MAX_LISTED_PER_KIND)) {
       console.log(`    record ${issue.record}: ${issue.name || "(unnamed)"} — ${issue.detail}`)
     }
