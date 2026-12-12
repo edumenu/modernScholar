@@ -20,6 +20,8 @@ Inspiration:
 
 - https://www.getmitra.com/
 - https://defiant.vc/ (neumorphism)
+- https://github.com/ (How features are laid out)
+- Look into your downloads folder and look for screenshots (/Users/edemdumenu/Downloads/Web Dashboard Interface Finance by Mikalai Haluza.jpeg)
 
 
 Typography

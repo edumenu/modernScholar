@@ -28,12 +28,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "future/Todos.md",
+                "file": "UI Ideas.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "Todos"
+              "title": "UI Ideas"
             }
           }
         ],
@@ -220,11 +220,11 @@
   },
   "active": "1902dff09a92fbce",
   "lastOpenFiles": [
-    "UI Ideas.md",
     "Welcome.md",
-    "future/Todos.md",
-    "future/web-animation-best-practices.md",
     "future/Website UI tips.md",
+    "future/Todos.md",
+    "UI Ideas.md",
+    "future/web-animation-best-practices.md",
     "PRDs/07_07_2026/homepage-rebrand/homepage-rebrand.md",
     "PRDs/07_07_2026/homepage-rebrand",
     "PRDs/07_07_2026",
